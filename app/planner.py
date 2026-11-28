@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+import heapq
 
 from app.ingest import Course, DAYS, format_clock
 
@@ -75,6 +76,16 @@ class Plan:
     simultaneous: tuple[Combination, ...]
     suggestions: tuple[Relaxation, ...] = ()
     fully_impossible: bool = False
+    # Set when the search hit its work ceiling, so callers can say the list is partial instead of
+    # presenting a truncated answer as complete.
+    truncated: bool = False
+
+
+# The dataset grew to ~360 current courses, which makes a four-person search over every weekday
+# 5e7 assignments (26s, 5.5GB) — far past the 512MB the service is allowed. A page shows 20 rows
+# plus a count, so the search stops after a bounded number of enumerations and reports the count as
+# a lower bound instead of exhausting memory.
+MAX_ENUMERATED = 120_000
 
 
 def _sport_matches(course: Course, person: Person) -> bool:
@@ -90,8 +101,36 @@ def _eligible(course: Course, person: Person) -> bool:
     )
 
 
-def _groups(candidates: list[list[Course]]) -> list[Combination]:
-    """Every assignment of distinct courses, one per person, that shares a day and an end time."""
+def _rank(group: Combination) -> tuple[int, int, tuple[str, ...]]:
+    """Order used everywhere a list of combinations is presented: cheapest first, then longest overlap."""
+    return (group.total_monthly_fee, -group.overlap_minutes, group.codes)
+
+
+class _Kept:
+    """Heap entry that sorts worst-first, so ``heapreplace`` drops the least attractive combination.
+
+    Ranks are unique because the final element is the combination's own code tuple, so no tie-break
+    is needed and the retained set is deterministic across runs.
+    """
+
+    __slots__ = ("rank", "combination")
+
+    def __init__(self, rank: tuple[int, int, tuple[str, ...]], combination: Combination) -> None:
+        self.rank = rank
+        self.combination = combination
+
+    def __lt__(self, other: "_Kept") -> bool:
+        return self.rank > other.rank
+
+
+def _groups(candidates: list[list[Course]], *, max_scan: int | None = None,
+            max_keep: int | None = None) -> tuple[list[Combination], bool]:
+    """Every assignment of distinct courses, one per person, that shares a day and an end time.
+
+    Returns ``(combinations, truncated)``. When ``max_scan`` is given the enumeration stops there
+    and only the best ``max_keep`` combinations (by :func:`_rank`) are kept, so a degenerate query
+    — four people, every weekday, all day — costs a bounded amount of memory instead of gigabytes.
+    """
     buckets: list[dict[tuple[str, str, int], list[Course]]] = []
     for eligible in candidates:
         bucket: dict[tuple[str, str, int], list[Course]] = defaultdict(list)
@@ -100,20 +139,41 @@ def _groups(candidates: list[list[Course]]) -> list[Combination]:
             bucket[(course.center, course.month, course.end)].append(course)
         buckets.append(bucket)
     found: list[Combination] = []
+    kept: list[_Kept] = []
+    scanned = 0
+    truncated = False
 
-    def extend(key: tuple[str, str, int], index: int, chosen: tuple[Course, ...], days: frozenset[str]) -> None:
+    def extend(key: tuple[str, str, int], index: int, chosen: tuple[Course, ...], days: frozenset[str]) -> bool:
+        nonlocal scanned, truncated
         if index == len(buckets):
-            common = tuple(day for day in DAYS if day in days)
-            found.append(Combination(chosen, common, key[2] - max(course.start for course in chosen)))
-            return
+            combination = Combination(chosen, tuple(day for day in DAYS if day in days),
+                                      key[2] - max(course.start for course in chosen))
+            scanned += 1
+            if max_keep is None:
+                found.append(combination)
+            else:
+                entry = _Kept(_rank(combination), combination)
+                if len(kept) < max_keep:
+                    heapq.heappush(kept, entry)
+                elif entry.rank < kept[0].rank:
+                    heapq.heapreplace(kept, entry)
+            if max_scan is not None and scanned >= max_scan:
+                truncated = True
+                return False
+            return True
         for course in buckets[index].get(key, ()):
             shared = days & set(course.days)
             if shared and all(course.code != other.code for other in chosen):
-                extend(key, index + 1, chosen + (course,), shared)
+                if not extend(key, index + 1, chosen + (course,), shared):
+                    return False
+        return True
 
     for key in set(buckets[0]).intersection(*buckets[1:]):
-        extend(key, 0, (), frozenset(DAYS))
-    return found
+        if not extend(key, 0, (), frozenset(DAYS)):
+            break
+    if max_keep is not None:
+        found = [entry.combination for entry in kept]
+    return found, truncated
 
 
 def _check_size(people: tuple[Person, ...]) -> None:
@@ -121,12 +181,20 @@ def _check_size(people: tuple[Person, ...]) -> None:
         raise ValueError(f"{MIN_PEOPLE}명에서 {MAX_PEOPLE}명까지 함께 찾을 수 있어요")
 
 
-def search(courses: tuple[Course, ...], *people: Person) -> Plan:
-    """Require every listed class day and its full session to fit each person."""
+def search(courses: tuple[Course, ...], *people: Person, bounded: bool = True) -> Plan:
+    """Require every listed class day and its full session to fit each person.
+
+    ``bounded`` caps the enumeration (see ``MAX_ENUMERATED``) so an ordinary request cannot exhaust
+    the service's memory. Tests and callers that need the full list pass ``bounded=False``.
+    """
     _check_size(people)
-    found = _groups([[course for course in courses if _eligible(course, person)] for person in people])
-    found.sort(key=lambda group: (group.total_monthly_fee, -group.overlap_minutes, group.codes))
-    return Plan(tuple(found))
+    candidates = [[course for course in courses if _eligible(course, person)] for person in people]
+    if bounded:
+        found, truncated = _groups(candidates, max_scan=MAX_ENUMERATED, max_keep=MAX_ENUMERATED)
+    else:
+        found, truncated = _groups(candidates)
+    found.sort(key=_rank)
+    return Plan(tuple(found), truncated=truncated)
 
 
 def _required_changes(group: Combination, people: tuple[Person, ...]) -> Relaxation:
@@ -200,8 +268,8 @@ def plan(courses: tuple[Course, ...], *people: Person) -> Plan:
     candidates = single or [best["combined"]]
     verified = []
     for candidate in candidates:
-        # 제안은 바꾼 조건으로 다시 검색해서 그 조합이 실제로 나올 때만 보여 준다.
-        rerun = search(courses, *candidate.people)
-        if candidate.witness in rerun.simultaneous:
+        # 제안은 바꾼 조건에서 그 조합이 실제로 성립하는지 확인한 뒤에만 보여 준다. 목록은 상한에
+        # 걸려 잘릴 수 있으므로, 다시 검색한 목록에 들어 있는지가 아니라 조건 자체를 확인한다.
+        if all(_eligible(course, person) for course, person in zip(candidate.witness.courses, candidate.people)):
             verified.append(candidate)
     return replace(result, suggestions=tuple(sorted(verified, key=lambda change: change.rank)))

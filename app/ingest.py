@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from collections.abc import Sequence
 import csv
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
@@ -19,7 +20,18 @@ DAYS = tuple("월화수목금토일")
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "var/courses.sqlite3"
 FIXTURE = ROOT / "data/fixtures/ilsan_2026-10.csv"
+FIXTURE_202612 = ROOT / "data/fixtures/ilsan_2026-12.csv"
 logger = logging.getLogger(__name__)
+
+# The provider re-published the dataset in 2026-11 with renamed columns. Rows are read through
+# one canonical name so both the old and the new export feed the same parser.
+COLUMN_ALIASES = {
+    "종목": ("종목", "강좌코드명"),
+    "금액": ("금액", "강좌금액"),
+    "링크": ("링크", "링크주소"),
+}
+# Required columns are matched through COLUMN_ALIASES; any one alias of each group is enough.
+REQUIRED = ("강좌번호", "시작월", "요일", "시작종료시간", "금액")
 
 
 @dataclass(frozen=True)
@@ -38,6 +50,9 @@ class Course:
     raw_end_date: str
     link: str
     raw: dict[str, str]
+    # Last date the row's own range reaches, kept apart from the verbatim columns above so the
+    # evidence page can still show the source text unchanged.
+    coverage_end: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +103,50 @@ def parse_month(value: str) -> str:
     return date.fromisoformat(value).strftime("%Y-%m")
 
 
+def _canonical_header(fieldnames: Sequence[str] | None) -> dict[str, str] | None:
+    """Map canonical names to the names this export actually uses, or None if a group is missing.
+
+    Optional columns (종목·링크) are mapped too, so callers never care which export they hold.
+    """
+    if not fieldnames:
+        return None
+    present = set(fieldnames)
+    mapping: dict[str, str] = {}
+    for canonical in (*REQUIRED, *COLUMN_ALIASES):
+        for alias in COLUMN_ALIASES.get(canonical, (canonical,)):
+            if alias in present:
+                mapping[canonical] = alias
+                break
+        else:
+            if canonical in REQUIRED:
+                return None
+    return mapping
+
+
+def _canonical_row(raw: dict[str, str], header: dict[str, str]) -> dict[str, str]:
+    """Return the row under canonical names, keeping every original column too."""
+    row = dict(raw)
+    for canonical, actual in header.items():
+        if canonical != actual:
+            row[canonical] = raw.get(actual, "")
+    return row
+
+
+def split_date_range(raw: dict[str, str]) -> tuple[str, str, str]:
+    """Return (raw_start, raw_end, coverage_end) from either export shape, showing text verbatim.
+
+    Old exports carry a `시작일` range plus a `종료일` column holding only the start date; new ones
+    carry a single `시작종료일자` range. Nothing here judges whether a class is running — that is
+    the reader's call — so both source columns are returned exactly as the file has them.
+    """
+    for column in ("시작일", "시작종료일자"):
+        parts = raw.get(column, "").split("~")
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            start, end = parts[0].strip(), parts[1].strip()
+            return raw.get("시작일", start), raw.get("종료일", start), end
+    return raw.get("시작일", ""), raw.get("종료일", ""), ""
+
+
 def parse_csv(data: bytes) -> ParsedCSV:
     """Count each invalid field independently; drop each invalid row once."""
     for encoding in ("cp949", "utf-8-sig", "utf-8"):
@@ -97,7 +156,8 @@ def parse_csv(data: bytes) -> ParsedCSV:
             continue
         # A UTF-8 file that happens to decode as CP949 must still have our header.
         reader = csv.DictReader(io.StringIO(decoded, newline=""))
-        if reader.fieldnames and {"강좌번호", "시작월", "요일", "시작종료시간", "금액"} <= set(reader.fieldnames):
+        header = _canonical_header(reader.fieldnames)
+        if header is not None:
             break
     else:
         raise ValueError("지원하는 인코딩 또는 필수 CSV 헤더가 없습니다")
@@ -111,6 +171,7 @@ def parse_csv(data: bytes) -> ParsedCSV:
         errors: list[str] = []
         original = {key: value or "" for key, value in row.items() if key is not None}
         raw = {key: value.strip() for key, value in original.items()}
+        raw = _canonical_row(raw, header)
         try:
             month = parse_month(raw.get("시작월", ""))
             months.append(month)
@@ -129,6 +190,8 @@ def parse_csv(data: bytes) -> ParsedCSV:
             errors.append("금액")
         if not raw.get("강좌번호"):
             errors.append("강좌번호")
+        # Newer exports carry one "시작종료일자" range instead of separate 시작일/종료일 columns.
+        start_date, end_date, coverage_end = split_date_range(raw)
         if errors:
             dropped.update(errors)
             continue
@@ -136,8 +199,8 @@ def parse_csv(data: bytes) -> ParsedCSV:
             code=raw["강좌번호"], center="일산스포츠센터", month=month,
             sport=raw.get("종목", ""), name=raw.get("강좌명", ""), days=days,
             start=start, end=end, monthly_fee=int(amount), audience=raw.get("강습반", ""),
-            raw_start_date=raw.get("시작일", ""), raw_end_date=raw.get("종료일", ""),
-            link=raw.get("링크", ""), raw=original,
+            raw_start_date=start_date, raw_end_date=end_date,
+            link=raw.get("링크", ""), raw=original, coverage_end=coverage_end,
         ))
     if not months:
         raise ValueError("유효한 시작월이 없습니다")
@@ -145,10 +208,37 @@ def parse_csv(data: bytes) -> ParsedCSV:
     return ParsedCSV(tuple(courses), row_count, dict(dropped), encoding, max(months))
 
 
+def _covers(course: Course, month: str) -> bool:
+    """True when the row's own date range reaches into ``month`` — read as text, not interpreted.
+
+    The export repeats one row per historical snapshot of the same 강좌번호, so only the row whose
+    range still covers the target month describes a class someone can join. ``9999-12-31`` is the
+    provider's "still open" marker; it is honoured here only because the provider documents it.
+    """
+    end = course.coverage_end
+    return bool(end) and (end.startswith("9999") or end[:7] >= month)
+
+
+def current_courses(courses: Sequence[Course], month: str) -> list[Course]:
+    """One row per 강좌번호 for ``month``: the snapshot whose range still covers that month.
+
+    Rows whose range already ended are history, not a class you can plan around, so they are left
+    out instead of overwriting a live snapshot with an expired one.
+    """
+    best: dict[str, Course] = {}
+    for course in courses:
+        if course.month != month or not _covers(course, month):
+            continue
+        current = best.get(course.code)
+        if current is None or course.coverage_end > current.coverage_end:
+            best[course.code] = course
+    return [best[code] for code in sorted(best)]
+
+
 def ingest(source: Path, database: Path = DEFAULT_DB) -> dict[str, str | int]:
     data = source.read_bytes()
     parsed = parse_csv(data)
-    latest = [course for course in parsed.courses if course.month == parsed.as_of_month]
+    latest = current_courses(parsed.courses, parsed.as_of_month)
     if not latest:
         raise ValueError("최신 월의 유효 강좌가 없어 기존 DB를 유지합니다")
     meta: dict[str, str | int] = {
