@@ -30,15 +30,45 @@ python3.12 -m venv .venv
 ```
 
 <http://127.0.0.1:8000/>에서 **예시 채우기 → 함께 갈 수 있는 조합 찾기**를 누릅니다.
-A·B 모두 화·목 18:00–19:00, 월 예산은 각각 100,000원·70,000원입니다.
-실제 강좌 `1029879` TRX(월 100,000원)와 `21832` 농구(월 35,000원)가
-화·목 18:00–18:50에 겹칩니다. 합계 월 회비는 135,000원입니다.
-같은 시간의 기구필라테스(`1021205`)는 월 160,000원이므로 예시의 예산으로는 나오지 않습니다.
+A·B 모두 화·목 19:00–20:00, 월 예산은 각각 100,000원·70,000원입니다.
+실제 강좌 `1014070` 트램폴린(월 60,000원)과 `21411` 필라테스(월 58,000원)가
+화·목 19:00–19:50에 겹칩니다. 합계 월 회비는 118,000원입니다.
 강습반 원문은 각각 `성인남여`·`청소년`입니다. 사용자의 수강 자격을 판정한 결과가 아닙니다.
 
 처음 실행하면 2026-10 원본 행 fixture로 `var/courses.sqlite3`를 만듭니다.
 DB가 이미 있으면 재수집하지 않고 해당 DB를 사용합니다. 파일을 다시 수집한 뒤에는 서버를 재시작하세요.
 `KSPO_DB_PATH` 환경변수로 DB 위치를 바꿀 수 있습니다. 화면은 Jinja2·로컬 CSS로 렌더링하며 JS·CDN·빌드 단계가 없습니다.
+
+## 운영 배포 (kspo.dcselfie.win)
+
+서버: OCI `158.180.94.136`, 저장소 `/home/ubuntu/kspo-public-data`, systemd `kspo-web`(127.0.0.1:8100, Caddy 뒤).
+`MemoryMax=512M`이므로 조회 상한(`planner.MAX_ENUMERATED`)을 크게 올리지 마세요.
+
+```sh
+# 1) 원본 CSV 내려받기 — 공공데이터포털 파일데이터는 로그인 없이 받을 수 있다
+curl -s -X POST 'https://www.data.go.kr/tcs/dss/selectFileDataDownload.do' \
+  -H 'Referer: https://www.data.go.kr/data/15114776/fileData.do' \
+  --data-urlencode 'publicDataPk=15114776' \
+  --data-urlencode 'publicDataDetailPk=uddi:daf9cfd0-4975-4646-a324-f16932b866ef' \
+  --data-urlencode 'fileDetailSn=1' --data-urlencode 'publicDataTyCode=PR0051'
+# 응답의 atchFileId로 실제 파일을 받는다
+curl -sL "https://www.data.go.kr/cmm/cmm/fileDownload.do?atchFileId=FILE_…&fileDetailSn=1&dataNm=…" -o ilsan.csv
+
+# 2) 서버에 올려서 적재 (원본 해시를 반드시 대조할 것)
+scp ilsan.csv arca-tunnel:/tmp/ilsan.csv
+ssh arca-tunnel 'cd /home/ubuntu/kspo-public-data \
+  && cp -a var/courses.sqlite3 /home/ubuntu/kspo-backup-$(date +%Y%m%d-%H%M%S).sqlite3 \
+  && .venv/bin/python -m app.ingest /tmp/ilsan.csv --db var/courses.sqlite3 \
+  && sudo systemctl restart kspo-web'
+
+# 3) 확인
+curl -s https://kspo.dcselfie.win/meta   # as_of_month·course_count·file_hash
+```
+
+`/meta`의 `as_of_month`가 기대한 달이 아니면 적재가 아니라 **데이터 문제**다. 화면의 예시 URL이
+실제로 조합을 내는지(`같은 시간에 각자 N개`, N>0)도 함께 확인한다. 데이터가 갱신되면 예시가
+0건이 될 수 있으며, 그때는 예시를 바꾸지 말고 새 데이터로 성립하는 조건을 다시 찾는다.
+
 
 | 경로 | 동작 |
 |---|---|
@@ -98,7 +128,8 @@ fixture 출처·추출 방식은 [data/fixtures/README.md](data/fixtures/README.
 - **모든 제안은 바뀐 조건으로 검색을 다시 실행**하고 제시한 근거 조합이 실제로 나오는지 검증합니다.
   예산 증액은 실제 결제액 증가가 아니라 입력한 예산 상한 대비 필요한 증가입니다. 실제 월 회비는 별도로 표시합니다.
   요일·시간만 바꾸는 경우 추가 예산은 0원입니다. 모든 제한을 해제해도 불가능하면 그 사실을 표시합니다.
-- 엔진은 모든 조합을 계산합니다. 화면에는 유형별 상위 20개와 전체 개수를 표시합니다.
+- 엔진은 조합을 **최대 12만 건까지** 계산하고, 그 이상이면 회비가 낮은 순으로 12만 건만 세어 화면에 `N+개`로 표시합니다.
+  화면에는 유형별 상위 20개와 집계된 개수를 표시하며, 상한에 걸린 경우 "N개까지만 세었어요"라고 밝힙니다.
 
 ## 데이터 한계를 표시하는 이유
 
@@ -107,8 +138,9 @@ fixture 출처·추출 방식은 [data/fixtures/README.md](data/fixtures/README.
 - `정원`은 잔여석이 아니며 수강 신청 가능 여부를 보장하지 않습니다. 등록 상태·실시간 좌석 정보가 없습니다.
 - `금액`은 **월 회비로 해석**합니다. 전체 강좌 기간의 총액·할인·추가 비용은 계산하지 않습니다.
 - `강습반`은 원문만 표시합니다. 아동 대상·성인 전용 등 자격을 추론하지 않습니다.
-- `시작일`에는 기간 문자열이, `종료일`에는 실제 시작일이 들어가는 사례가 있습니다.
-  두 필드를 원문 보존하고, 월 판정에는 사용하지 않습니다. `9999-12-31`을 운영 중이라는 표지로 사용하지 않습니다.
+- `시작일`·`종료일`은 이름만 보고 해석하지 않고 원문을 그대로 보존합니다. 같은 강좌번호가 월별 스냅샷마다
+  한 행씩 반복되는 내보내기에서는 **수강 기간이 기준 월까지 남아 있는 행**만 계산에 쓰고, 나머지는 이력으로 둡니다.
+  종료일 `9999-12-31`은 제공처가 "현재 계속 이용 가능한 강좌"라고 안내한 표기라 그 뜻으로만 사용합니다.
 - 소개문의 `2013 ~ 2025-08` 대신 **파일에서 계산한 기준 월**을 표시합니다. 현재 달 시간표라는 보장은 없습니다.
 - 이용허락 유형은 CSV에 없습니다. [원 제공처 이용허락범위](https://www.data.go.kr/data/15114776/fileData.do)를 확인해야 하며,
   확인하지 못한 유형을 임의로 표기하지 않습니다. 근거 화면에도 같은 안내를 표시합니다.
