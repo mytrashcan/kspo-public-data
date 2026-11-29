@@ -108,11 +108,12 @@
 
 <div class="lists">
   <section class="list" id="simultaneous" aria-labelledby="simultaneous-title">
-    <h2 id="simultaneous-title">같은 시간에 각자 <span>{{ result.simultaneous|length }}개</span></h2>
+    <h2 id="simultaneous-title">같은 시간에 각자 <span>{% if result.truncated %}{{ result.simultaneous|length }}+{% else %}{{ result.simultaneous|length }}{% endif %}개</span></h2>
     <p class="help">같은 요일, 마치는 시각이 같고 수업 시간이 겹쳐요. 한 사람에 한 수업씩, 모두 다른 수업이에요. {{ words[0] }}이 합친 회비가 낮은 순, 겹치는 시간이 긴 순이에요.</p>
     {% if simultaneous_rows %}
     <ol class="picks">{% for row in simultaneous_rows %}{{ group_row(row) }}{% endfor %}</ol>
-    {% if result.simultaneous|length > 20 %}<p class="help">상위 20개만 보여요. 조건을 좁히면 다른 조합을 볼 수 있어요.</p>{% endif %}
+    {% if result.truncated %}<p class="help">조합이 너무 많아 회비가 낮은 순으로 {{ result.simultaneous|length }}개까지만 세었어요. 요일이나 시간을 좁히면 전체를 셀 수 있어요.</p>
+    {% elif result.simultaneous|length > 20 %}<p class="help">상위 20개만 보여요. 조건을 좁히면 다른 조합을 볼 수 있어요.</p>{% endif %}
     {% else %}<p class="none">지금 조건으로는 같은 시간에 들을 수 있는 {{ '짝이' if people|length == 2 else '조합이' }} 없어요.</p>{% endif %}
   </section>
 </div>
